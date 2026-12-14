@@ -13,21 +13,38 @@ import TarjetasResumen from './TarjetasResumen'
 import MetasResumen from './MetasResumen'
 import PatrimonioDesglose from './PatrimonioDesglose'
 import { useDeudaPorPersona } from '../hooks/useDeudaPorPersona'
-import { fmt, cn, sumaApartadosPersonales } from '@lib/utils'
+import { useTransferenciasList } from '@modules/transactions/hooks/useTransferenciasList'
+import { parsearMetodoPago } from '@modules/transactions/hooks/useTransacciones'
+import { fmt, cn, sumaApartadosPersonales, montoParaPersona } from '@lib/utils'
 import { format, subMonths, startOfMonth, endOfMonth } from 'date-fns'
 import { es } from 'date-fns/locale'
 import { ArrowUpRight, ArrowDownRight, ChevronDown } from 'lucide-react'
 
-// Flujo (ingresos - gastos) del mes calendario anterior, a partir del mismo
-// arreglo ya filtrado (contexto/persona) que se usa para el flujo del mes actual.
-function flujoMesAnterior(txFiltrado) {
-  const hoy = new Date()
-  const inicio = format(startOfMonth(subMonths(hoy, 1)), 'yyyy-MM-dd')
-  const fin    = format(endOfMonth(subMonths(hoy, 1)), 'yyyy-MM-dd')
-  const tx = txFiltrado.filter((t) => t.fecha >= inicio && t.fecha <= fin)
-  const ingresos = tx.filter((t) => t.tipo === 'ingreso').reduce((s, t) => s + Number(t.monto), 0)
-  const gastos   = tx.filter((t) => t.tipo === 'gasto').reduce((s, t) => s + Number(t.monto), 0)
-  return ingresos - gastos
+function rangoMes(offset) {
+  const ref = subMonths(new Date(), offset)
+  return {
+    desde: format(startOfMonth(ref), 'yyyy-MM-dd'),
+    hasta: format(endOfMonth(ref), 'yyyy-MM-dd'),
+  }
+}
+
+const pagadoConTarjeta = (t) =>
+  parsearMetodoPago(t.metodo_pago, t.cuenta_id, t.tarjeta_id)?.tipo === 'tarjeta'
+
+// Flujo de dinero real de un mes: lo que entró a cuentas − lo que salió de
+// cuentas (gastos pagados con débito/efectivo + pagos a tarjeta). Los gastos
+// con tarjeta no cuentan al hacerse: cuentan cuando se paga la tarjeta, así
+// no se cuentan dos veces. Con `persona`, lo compartido ('ambos') va al 50%.
+function flujoDeDinero({ tx, transferencias, cuentasIds, persona, offset = 0 }) {
+  const { desde, hasta } = rangoMes(offset)
+  const delMes = tx.filter((t) => t.fecha >= desde && t.fecha <= hasta && !pagadoConTarjeta(t))
+  const monto = (t) => montoParaPersona(t, persona)
+  const ingresos = delMes.filter((t) => t.tipo === 'ingreso').reduce((s, t) => s + monto(t), 0)
+  const gastos   = delMes.filter((t) => t.tipo === 'gasto').reduce((s, t) => s + monto(t), 0)
+  const pagosTarjeta = transferencias
+    .filter((tr) => tr.tipo === 'pago_tarjeta' && tr.fecha >= desde && tr.fecha <= hasta && cuentasIds.has(tr.origen_cuenta_id))
+    .reduce((s, tr) => s + Number(tr.monto), 0)
+  return { ingresos, gastos, pagosTarjeta, flujo: ingresos - gastos - pagosTarjeta }
 }
 
 // % de cambio de un valor respecto a su "anterior" — null si no hay base
@@ -39,13 +56,13 @@ function pctVsAnterior(actual, anterior) {
 
 // Monto de un solo tipo (ingreso/gasto) en el mes calendario anterior —
 // usado por los deltas "vs mes anterior" de Ingresos y Gastos en el switch.
-function montoMesAnterior(txFiltrado, tipo) {
+function montoMesAnterior(txFiltrado, tipo, persona) {
   const hoy = new Date()
   const inicio = format(startOfMonth(subMonths(hoy, 1)), 'yyyy-MM-dd')
   const fin    = format(endOfMonth(subMonths(hoy, 1)), 'yyyy-MM-dd')
   return txFiltrado
     .filter((t) => t.fecha >= inicio && t.fecha <= fin && t.tipo === tipo)
-    .reduce((s, t) => s + Number(t.monto), 0)
+    .reduce((s, t) => s + montoParaPersona(t, persona), 0)
 }
 
 function Colapsable({ titulo, children }) {
@@ -139,31 +156,33 @@ function IngresosGastosCard({ ingresos, gastos }) {
   )
 }
 
-// Veredicto inmediato de qué tan sano viene el mes — antes el usuario tenía
-// que leer 4 números sueltos para sacar esta conclusión. El criterio:
-// flujo negativo = gastando más de lo que entra (rojo); ≥85% de ingresos ya
-// gastado = ajustado (amarillo); si no, va bien (verde).
-function SaludMes({ ingresos, gastos, flujo, nombre }) {
-  const pctGastado = ingresos > 0 ? (gastos / ingresos) * 100 : 0
+// Veredicto inmediato de qué tan sano viene el mes, con dinero real:
+// ingresos − gastos en efectivo/débito − pagos a tarjeta. Flujo negativo =
+// sale más de lo que entra (rojo); ≥85% de ingresos ya usado = ajustado
+// (amarillo); si no, va bien (verde). Avisa además la tarjeta por pagar.
+function SaludMes({ ingresos, gastos, pagosTarjeta, flujo, nombre, deudaTarjetas }) {
+  const salidas = gastos + pagosTarjeta
+  const pctGastado = ingresos > 0 ? (salidas / ingresos) * 100 : 0
+  const desglose = `Entró ${fmt(ingresos)}; salió ${fmt(gastos)} en gastos y ${fmt(pagosTarjeta)} en pagos a tarjeta.`
 
   let estado
   if (flujo < 0) {
     estado = {
       emoji: '🔴', color: 'text-bad', barColor: 'bg-bad', bg: 'bg-bad/10', borde: 'border-bad/25',
-      veredicto: 'Gastando más de lo que entra',
-      detalle: `Este mes ${nombre} gastó ${fmt(Math.abs(flujo))} más de lo que ingresó.`,
+      veredicto: 'Sale más de lo que entra',
+      detalle: `Este mes a ${nombre} le salieron ${fmt(Math.abs(flujo))} más de lo que le entró. ${desglose}`,
     }
   } else if (pctGastado >= 85) {
     estado = {
       emoji: '🟡', color: 'text-warn', barColor: 'bg-warn', bg: 'bg-warn/10', borde: 'border-warn/25',
       veredicto: 'Vas ajustado este mes',
-      detalle: `Te queda ${fmt(flujo)} de margen — ya llevas ${Math.round(pctGastado)}% de tus ingresos gastado.`,
+      detalle: `Quedan ${fmt(flujo)} de lo que entró este mes. ${desglose}`,
     }
   } else {
     estado = {
       emoji: '🟢', color: 'text-ok', barColor: 'bg-ok', bg: 'bg-ok/10', borde: 'border-ok/25',
       veredicto: 'Vas bien este mes',
-      detalle: `Llevas ${fmt(flujo)} de sobrante y solo ${Math.round(pctGastado)}% de tus ingresos gastado.`,
+      detalle: `Quedan ${fmt(flujo)} de lo que entró este mes. ${desglose}`,
     }
   }
 
@@ -175,12 +194,17 @@ function SaludMes({ ingresos, gastos, flujo, nombre }) {
           <span className={cn('text-sm lg:text-lg font-bold', estado.color)}>{estado.veredicto}</span>
         </div>
         <p className="text-xs lg:text-sm text-gray-300 leading-relaxed">{estado.detalle}</p>
+        {deudaTarjetas > 0.5 && (
+          <p className="text-xs lg:text-sm text-warn mt-1.5">
+            Ojo: aún hay {fmt(deudaTarjetas)} de tarjeta por pagar.
+          </p>
+        )}
       </div>
       <div className="w-full sm:w-40 lg:w-56 flex-shrink-0">
         <div className="h-2 bg-white/10 rounded-full overflow-hidden mb-1.5">
           <div className={cn('h-full rounded-full', estado.barColor)} style={{ width: `${Math.min(pctGastado, 100)}%` }} />
         </div>
-        <p className="text-[11px] text-gray-400 text-right">{Math.round(pctGastado)}% de ingresos gastado</p>
+        <p className="text-[11px] text-gray-400 text-right">{Math.round(pctGastado)}% de lo que entró ya salió</p>
       </div>
     </div>
   )
@@ -200,7 +224,7 @@ function desglosePatrimonio(cuentasFiltradas, apartados, predCuenta, deudaTarjet
 }
 
 // ── Vista Pareja (todo personal combinado) ────────────────────
-function VistaPareja({ txMesData, txHistoricoData, cuentas, tarjetas, apartados, deuda, nombres }) {
+function VistaPareja({ txMesData, txHistoricoData, transferencias, cuentas, tarjetas, apartados, deuda, nombres }) {
   const tx        = txMesData.filter((t) => t.contexto !== 'negocio')
   const txHist    = txHistoricoData.filter((t) => t.contexto !== 'negocio')
   const patrimonio = cuentas.filter((c) => c.persona !== 'negocio').reduce((s, c) => s + Number(c.saldo), 0)
@@ -208,8 +232,10 @@ function VistaPareja({ txMesData, txHistoricoData, cuentas, tarjetas, apartados,
     - tarjetas.reduce((s, t) => s + Number(t.saldo_total), 0)
   const ingresos  = tx.filter((t) => t.tipo === 'ingreso').reduce((s, t) => s + Number(t.monto), 0)
   const gastos    = tx.filter((t) => t.tipo === 'gasto').reduce((s, t) => s + Number(t.monto), 0)
-  const flujo     = ingresos - gastos
   const cuentasPareja = cuentas.filter((c) => c.persona !== 'negocio')
+  const cuentasIds = useMemo(() => new Set(cuentasPareja.map((c) => c.id)), [cuentasPareja])
+  const dinero = flujoDeDinero({ tx: txHist, transferencias, cuentasIds })
+  const flujo  = dinero.flujo
   const desglose  = desglosePatrimonio(
     cuentasPareja, apartados, () => true,
     tarjetas.reduce((s, t) => s + Number(t.saldo_total), 0)
@@ -220,13 +246,14 @@ function VistaPareja({ txMesData, txHistoricoData, cuentas, tarjetas, apartados,
   const sparkIngresos = useMemo(() => buildCumulativoMes(tx, 'ingreso'), [tx])
   const sparkGastos   = useMemo(() => buildCumulativoMes(tx, 'gasto'), [tx])
 
-  const flujoAnterior = useMemo(() => flujoMesAnterior(txHist), [txHist])
+  const flujoAnterior = flujoDeDinero({ tx: txHist, transferencias, cuentasIds, offset: 1 }).flujo
   const deltaFlujo     = pctVsAnterior(flujo, flujoAnterior)
   const deltaPatrimonio = pctVsAnterior(patrimonio, patrimonio - flujo)
   const ingresosAnterior = useMemo(() => montoMesAnterior(txHist, 'ingreso'), [txHist])
   const gastosAnterior   = useMemo(() => montoMesAnterior(txHist, 'gasto'), [txHist])
   const deltaIngresos = pctVsAnterior(ingresos, ingresosAnterior)
   const deltaGastos   = pctVsAnterior(gastos, gastosAnterior)
+  const deudaPersonal = deuda.p1 + deuda.p2 + deuda.ambos
 
   const metricsGrid = [
     { label: 'Patrimonio',    valor: patrimonio, positivo: patrimonio >= 0, sufijo: patrimonio >= 0 ? 'activo' : 'déficit', deltaPct: deltaPatrimonio, sparkData: sparkPatrim },
@@ -237,7 +264,7 @@ function VistaPareja({ txMesData, txHistoricoData, cuentas, tarjetas, apartados,
 
   return (
     <div className="space-y-3 lg:space-y-6">
-      <SaludMes ingresos={ingresos} gastos={gastos} flujo={flujo} nombre="la pareja" />
+      <SaludMes {...dinero} nombre="la pareja" deudaTarjetas={deudaPersonal} />
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4">
         {metricsGrid.map((m) => <MetricaCard key={m.label} {...m} />)}
       </div>
@@ -258,7 +285,7 @@ function VistaPareja({ txMesData, txHistoricoData, cuentas, tarjetas, apartados,
 }
 
 // ── Vista individual de una persona ──────────────────────────
-function VistaPersona({ persona, nombre, txMesData, txHistoricoData, cuentas, tarjetas, apartados, deuda }) {
+function VistaPersona({ persona, nombre, txMesData, txHistoricoData, transferencias, cuentas, tarjetas, apartados, deuda }) {
   // Solo cuentas propias (no compartidas, no negocio)
   const cuentasPersona = cuentas.filter((c) => c.persona === persona)
   const tarjetasPersona = tarjetas.filter((t) => t.persona === persona)
@@ -273,9 +300,12 @@ function VistaPersona({ persona, nombre, txMesData, txHistoricoData, cuentas, ta
   const tx = txMesData.filter((t) => t.contexto !== 'negocio' && (t.persona === persona || t.persona === 'ambos'))
   const txHist = txHistoricoData.filter((t) => t.contexto !== 'negocio' && (t.persona === persona || t.persona === 'ambos'))
 
-  const ingresos = tx.filter((t) => t.tipo === 'ingreso').reduce((s, t) => s + Number(t.monto), 0)
-  const gastos   = tx.filter((t) => t.tipo === 'gasto').reduce((s, t) => s + Number(t.monto), 0)
-  const flujo    = ingresos - gastos
+  // Lo compartido ('ambos') cuenta al 50% para cada uno
+  const ingresos = tx.filter((t) => t.tipo === 'ingreso').reduce((s, t) => s + montoParaPersona(t, persona), 0)
+  const gastos   = tx.filter((t) => t.tipo === 'gasto').reduce((s, t) => s + montoParaPersona(t, persona), 0)
+  const cuentasIds = useMemo(() => new Set(cuentasPersona.map((c) => c.id)), [cuentasPersona])
+  const dinero = flujoDeDinero({ tx: txHist, transferencias, cuentasIds, persona })
+  const flujo  = dinero.flujo
   const desglose = desglosePatrimonio(cuentasPersona, apartados, () => true, deudaTarjetas)
 
   const sparkFlujo  = useMemo(() => buildSparklineData(tx, 14), [tx])
@@ -283,13 +313,15 @@ function VistaPersona({ persona, nombre, txMesData, txHistoricoData, cuentas, ta
   const sparkIngresos = useMemo(() => buildCumulativoMes(tx, 'ingreso'), [tx])
   const sparkGastos   = useMemo(() => buildCumulativoMes(tx, 'gasto'), [tx])
 
-  const flujoAnterior = useMemo(() => flujoMesAnterior(txHist), [txHist])
+  const flujoAnterior = flujoDeDinero({ tx: txHist, transferencias, cuentasIds, persona, offset: 1 }).flujo
   const deltaFlujo     = pctVsAnterior(flujo, flujoAnterior)
   const deltaPatrimonio = pctVsAnterior(patrimonio, patrimonio - flujo)
-  const ingresosAnterior = useMemo(() => montoMesAnterior(txHist, 'ingreso'), [txHist])
-  const gastosAnterior   = useMemo(() => montoMesAnterior(txHist, 'gasto'), [txHist])
+  const ingresosAnterior = useMemo(() => montoMesAnterior(txHist, 'ingreso', persona), [txHist, persona])
+  const gastosAnterior   = useMemo(() => montoMesAnterior(txHist, 'gasto', persona), [txHist, persona])
   const deltaIngresos = pctVsAnterior(ingresos, ingresosAnterior)
   const deltaGastos   = pctVsAnterior(gastos, gastosAnterior)
+  // Su parte de la tarjeta: lo suyo + la mitad de lo compartido
+  const deudaSuya = deuda[persona] + deuda.ambos / 2
 
   const metricsGrid = [
     { label: `Patrimonio de ${nombre}`, valor: patrimonio, positivo: patrimonio >= 0, sufijo: patrimonio >= 0 ? 'activo' : 'déficit', deltaPct: deltaPatrimonio, sparkData: sparkPatrim },
@@ -300,7 +332,7 @@ function VistaPersona({ persona, nombre, txMesData, txHistoricoData, cuentas, ta
 
   return (
     <div className="space-y-3 lg:space-y-6">
-      <SaludMes ingresos={ingresos} gastos={gastos} flujo={flujo} nombre={nombre} />
+      <SaludMes {...dinero} nombre={nombre} deudaTarjetas={deudaSuya} />
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4">
         {metricsGrid.map((m) => <MetricaCard key={m.label} {...m} />)}
       </div>
@@ -344,12 +376,18 @@ function VistaPersona({ persona, nombre, txMesData, txHistoricoData, cuentas, ta
 }
 
 // ── Componente principal ──────────────────────────────────────
+// Mes anterior + mes actual: lo que necesitan el flujo y su comparación
+function rangoTransferencias() {
+  return { desde: rangoMes(1).desde, hasta: rangoMes(0).hasta }
+}
+
 export default function DashboardPersonal({ txMesData, txHistoricoData, nombres }) {
   const [subVista, setSubVista] = useState('pareja')
   const { data: cuentas = [] }  = useCuentas()
   const { data: tarjetas = [] } = useTarjetas()
   const { data: apartados = [] } = useTodosLosApartados()
   const deuda = useDeudaPorPersona(tarjetas)
+  const { data: transferencias = [] } = useTransferenciasList(rangoTransferencias())
 
   const SUB_TABS = [
     { id: 'pareja', label: '👫 Pareja' },
@@ -381,21 +419,21 @@ export default function DashboardPersonal({ txMesData, txHistoricoData, nombres 
         <div className="lg:max-w-6xl">
           {subVista === 'pareja' && (
             <VistaPareja
-              txMesData={txMesData} txHistoricoData={txHistoricoData}
+              txMesData={txMesData} txHistoricoData={txHistoricoData} transferencias={transferencias}
               cuentas={cuentas} tarjetas={tarjetas} apartados={apartados} deuda={deuda} nombres={nombres}
             />
           )}
           {subVista === 'p1' && (
             <VistaPersona
               persona="p1" nombre={nombres.p1}
-              txMesData={txMesData} txHistoricoData={txHistoricoData}
+              txMesData={txMesData} txHistoricoData={txHistoricoData} transferencias={transferencias}
               cuentas={cuentas} tarjetas={tarjetas} apartados={apartados} deuda={deuda}
             />
           )}
           {subVista === 'p2' && (
             <VistaPersona
               persona="p2" nombre={nombres.p2}
-              txMesData={txMesData} txHistoricoData={txHistoricoData}
+              txMesData={txMesData} txHistoricoData={txHistoricoData} transferencias={transferencias}
               cuentas={cuentas} tarjetas={tarjetas} apartados={apartados} deuda={deuda}
             />
           )}
